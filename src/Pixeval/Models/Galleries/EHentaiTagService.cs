@@ -1,0 +1,124 @@
+// Copyright (c) Pixeval.
+// Licensed under the GPL-3.0 License.
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net.Http;
+using System.Threading;
+using System.Threading.Tasks;
+using Emaki;
+using Emaki.TagTranslation;
+using Misaki;
+using Pixeval.AppManagement.Settings;
+using Pixeval.Utilities;
+
+namespace Pixeval.Models.Galleries;
+
+internal sealed class EHentaiTagService(
+    TagDatabaseStore store,
+    EHentaiClient client,
+    SearchSettingsGroup settings,
+    FileLogger logger)
+{
+    private const int SuggestionLimit = 100;
+
+    private long _retryAfter;
+
+    public event Action? TranslationChanged;
+
+    public void NotifyTranslationChanged()
+    {
+        Volatile.Write(ref _retryAfter, 0);
+        TranslationChanged?.Invoke();
+    }
+
+    public async Task UpdateAsync(CancellationToken token = default)
+    {
+        _ = await store.UpdateAsync(token).ConfigureAwait(false);
+        NotifyTranslationChanged();
+    }
+
+    public async Task<ILookup<ITagCategory, ITag>> GetTagsAsync(
+        Gallery gallery,
+        CancellationToken token = default)
+    {
+        var tags = gallery.Tags;
+        if (tags.Count is 0 || await TryOpenDatabaseAsync(token).ConfigureAwait(false) is not { } database)
+            return tags;
+
+        return tags.SelectMany(group => group)
+            .Select(tag => database.Find(tag.Category.Name, tag.Name) is { } translation
+                ? new DisplayTag(tag, translation.TranslatedName)
+                : tag)
+            .ToLookup(tag => tag.Category);
+    }
+
+    public async Task<IReadOnlyList<(GalleryTagInput Input, TranslatedTag Tag)>> SuggestAsync(
+        string source,
+        CancellationToken token = default)
+    {
+        var terms = GalleryTagInput.ParseTerms(source);
+        if (terms.Count is 0)
+            return [];
+
+        if (await TryOpenDatabaseAsync(token).ConfigureAwait(false) is { } database)
+        {
+            var matches = new List<(GalleryTagInput Input, TranslatedTag Tag)>();
+            var seen = new HashSet<TranslatedTag>();
+            foreach (var input in terms)
+            {
+                token.ThrowIfCancellationRequested();
+                if (input.Keyword is [var character] && (char.IsAsciiLetterOrDigit(character) || character is '_'))
+                    continue;
+
+                var group = input.Namespace is "tag" ? null : input.Namespace;
+                foreach (var tag in database.Suggest(input.Keyword, group, SuggestionLimit))
+                {
+                    if (seen.Add(tag))
+                        matches.Add((input, tag));
+                    if (matches.Count is SuggestionLimit)
+                        return matches;
+                }
+            }
+            return matches;
+        }
+
+        var lastTerm = terms[^1];
+        var query = lastTerm.Namespace is null or "tag" ? lastTerm.Keyword : $"{lastTerm.Namespace}:{lastTerm.Keyword}";
+        var suggestions = await client.SuggestTagsAsync(query, token).ConfigureAwait(false);
+        return suggestions
+            .Select(tag => (lastTerm, new TranslatedTag(tag.Namespace, tag.Name, tag.Name)))
+            .ToArray();
+    }
+
+    private async Task<TagDatabase?> TryOpenDatabaseAsync(CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (!settings.EnableEHentaiTagTranslation || Environment.TickCount64 < Volatile.Read(ref _retryAfter))
+            return null;
+
+        try
+        {
+            return await store.OpenAsync(token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException or UnauthorizedAccessException
+                                   || ex is OperationCanceledException && !token.IsCancellationRequested)
+        {
+            // Avoid retrying the same failed download on every keystroke.
+            Volatile.Write(ref _retryAfter, Environment.TickCount64 + (long) TimeSpan.FromMinutes(1).TotalMilliseconds);
+            logger.LogWarning("Could not open the E-Hentai tag database.", ex);
+            return null;
+        }
+    }
+
+    private sealed record DisplayTag(ITag Tag, string TranslatedName) : ITag
+    {
+        public ITagCategory Category => Tag.Category;
+
+        public string Name => Tag.Name;
+
+        public string Description => Tag.Description;
+    }
+}
